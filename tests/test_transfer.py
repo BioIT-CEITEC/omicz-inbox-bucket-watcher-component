@@ -112,7 +112,7 @@ class TestTransferManager:
         # First copy succeeds, second fails
         call_count = [0]
 
-        async def mock_copy_object(source_bucket, source_key, dest_bucket, dest_key):
+        async def mock_copy_object(source_bucket, source_key, dest_bucket, dest_key, size):
             call_count[0] += 1
             if call_count[0] == 2:
                 raise Exception("Copy failed")

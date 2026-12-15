@@ -8,15 +8,33 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, AsyncIterator, List, Optional
 
 import aiobotocore.session
 from aiobotocore.client import AioBaseClient
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
+
+# S3 hard limits for multipart uploads.
+MAX_MULTIPART_PARTS = 10_000
+MIN_PART_SIZE = 5 * 1024 * 1024  # 5 MiB, required for every part but the last
+# S3 rejects a single CopyObject above 5 GiB.
+MAX_SINGLE_COPY_SIZE = 5 * 1024 * 1024 * 1024
+
+# Object metadata headers that CopyObject preserves implicitly but that a
+# multipart copy must re-declare on CreateMultipartUpload.
+_COPIED_HEADERS = (
+    "ContentType",
+    "ContentEncoding",
+    "ContentDisposition",
+    "ContentLanguage",
+    "CacheControl",
+)
 
 
 @dataclass
@@ -50,6 +68,12 @@ class S3Client:
         endpoint_url: Optional[str] = None,
         use_ssl: bool = True,
         verify_ssl: bool = True,
+        connect_timeout: int = 10,
+        read_timeout: int = 300,
+        max_pool_connections: int = 50,
+        multipart_copy_threshold: int = 256 * 1024 * 1024,
+        multipart_copy_part_size: int = 256 * 1024 * 1024,
+        multipart_copy_concurrency: int = 8,
     ):
         """Initialize S3 client.
 
@@ -58,11 +82,29 @@ class S3Client:
             endpoint_url: Custom S3 endpoint (for MinIO/localstack)
             use_ssl: Use SSL for connections
             verify_ssl: Verify SSL certificates
+            connect_timeout: Socket connect timeout in seconds
+            read_timeout: Socket read timeout in seconds; a server-side copy of a
+                large part holds the connection open until S3 finishes it
+            max_pool_connections: Connection pool size; must cover concurrent
+                copies multiplied by multipart_copy_concurrency
+            multipart_copy_threshold: Objects at or above this size are copied
+                with UploadPartCopy instead of a single CopyObject
+            multipart_copy_part_size: Target part size for multipart copies
+            multipart_copy_concurrency: Max parts copied in parallel per object
         """
         self.region = region
         self.endpoint_url = endpoint_url
         self.use_ssl = use_ssl
         self.verify_ssl = verify_ssl
+        self.multipart_copy_threshold = min(multipart_copy_threshold, MAX_SINGLE_COPY_SIZE)
+        self.multipart_copy_part_size = max(multipart_copy_part_size, MIN_PART_SIZE)
+        self.multipart_copy_concurrency = max(1, multipart_copy_concurrency)
+        self._boto_config = BotoConfig(
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            max_pool_connections=max_pool_connections,
+            retries={"max_attempts": 3, "mode": "standard"},
+        )
         self._session = aiobotocore.session.get_session()
         self._client: Optional[AioBaseClient] = None
 
@@ -75,6 +117,7 @@ class S3Client:
                 endpoint_url=self.endpoint_url,
                 use_ssl=self.use_ssl,
                 verify=self.verify_ssl if self.verify_ssl else False,
+                config=self._boto_config,
             ).__aenter__()
         return self._client
 
@@ -217,24 +260,119 @@ class S3Client:
         source_key: str,
         dest_bucket: str,
         dest_key: str,
+        size: Optional[int] = None,
     ) -> None:
-        """Copy an object within or between buckets.
+        """Copy an object within or between buckets, server-side.
+
+        Objects at or above ``multipart_copy_threshold`` are copied with
+        UploadPartCopy. A single CopyObject keeps one HTTP request open for the
+        entire server-side copy, so large objects exceed the socket read timeout
+        (and S3 rejects CopyObject above 5 GiB outright).
 
         Args:
             source_bucket: Source bucket name
             source_key: Source object key
             dest_bucket: Destination bucket name
             dest_key: Destination object key
+            size: Source object size if already known; avoids an extra HEAD
         """
-        client = await self._get_client()
-        copy_source = {"Bucket": source_bucket, "Key": source_key}
+        head: Optional[dict[str, Any]] = None
+        if size is None:
+            head = await self._head_object_raw(source_bucket, source_key)
+            size = head["ContentLength"]
 
-        await self._retry_operation(
-            client.copy_object,
-            CopySource=copy_source,
-            Bucket=dest_bucket,
-            Key=dest_key,
+        if size < self.multipart_copy_threshold:
+            client = await self._get_client()
+            await self._retry_operation(
+                client.copy_object,
+                CopySource={"Bucket": source_bucket, "Key": source_key},
+                Bucket=dest_bucket,
+                Key=dest_key,
+            )
+            return
+
+        if head is None:
+            head = await self._head_object_raw(source_bucket, source_key)
+
+        await self._multipart_copy(source_bucket, source_key, dest_bucket, dest_key, size, head)
+
+    async def _multipart_copy(
+        self,
+        source_bucket: str,
+        source_key: str,
+        dest_bucket: str,
+        dest_key: str,
+        size: int,
+        head: dict[str, Any],
+    ) -> None:
+        """Copy a large object with ranged UploadPartCopy requests."""
+        client = await self._get_client()
+
+        # Honour the 10,000-part limit; grow the part size when necessary.
+        part_size = max(self.multipart_copy_part_size, math.ceil(size / MAX_MULTIPART_PARTS))
+        part_count = math.ceil(size / part_size)
+
+        create_kwargs: dict[str, Any] = {"Bucket": dest_bucket, "Key": dest_key}
+        for header in _COPIED_HEADERS:
+            if value := head.get(header):
+                create_kwargs[header] = value
+        if metadata := head.get("Metadata"):
+            create_kwargs["Metadata"] = metadata
+
+        create_response = await self._retry_operation(
+            client.create_multipart_upload, **create_kwargs
         )
+        upload_id = create_response["UploadId"]
+        logger.info(
+            f"Multipart copy {source_key} -> {dest_key}: "
+            f"{size} bytes in {part_count} parts of {part_size} bytes (upload {upload_id})"
+        )
+
+        semaphore = asyncio.Semaphore(self.multipart_copy_concurrency)
+
+        async def copy_part(part_number: int) -> dict[str, Any]:
+            start = (part_number - 1) * part_size
+            end = min(start + part_size, size) - 1
+            async with semaphore:
+                response = await self._retry_operation(
+                    client.upload_part_copy,
+                    Bucket=dest_bucket,
+                    Key=dest_key,
+                    UploadId=upload_id,
+                    PartNumber=part_number,
+                    CopySource={"Bucket": source_bucket, "Key": source_key},
+                    CopySourceRange=f"bytes={start}-{end}",
+                )
+            return {
+                "PartNumber": part_number,
+                "ETag": response["CopyPartResult"]["ETag"],
+            }
+
+        tasks = [asyncio.ensure_future(copy_part(n)) for n in range(1, part_count + 1)]
+        try:
+            parts = await asyncio.gather(*tasks)
+            await self._retry_operation(
+                client.complete_multipart_upload,
+                Bucket=dest_bucket,
+                Key=dest_key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},
+            )
+        except BaseException:
+            # Stop in-flight part copies first: a part landing after the abort
+            # would resurrect the upload. Then drop it so S3 stops billing parts.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await client.abort_multipart_upload(
+                    Bucket=dest_bucket, Key=dest_key, UploadId=upload_id
+                )
+            except Exception as abort_error:  # pragma: no cover - best effort
+                logger.error(
+                    f"Failed to abort multipart upload {upload_id} for {dest_key}: {abort_error}"
+                )
+            raise
 
     async def delete_object(self, bucket: str, key: str) -> None:
         """Delete a single object.
@@ -274,6 +412,11 @@ class S3Client:
                 for error in errors:
                     logger.error(f"Failed to delete {error['Key']}: {error['Message']}")
 
+    async def _head_object_raw(self, bucket: str, key: str) -> dict[str, Any]:
+        """Get the raw HeadObject response, including metadata headers."""
+        client = await self._get_client()
+        return await self._retry_operation(client.head_object, Bucket=bucket, Key=key)
+
     async def head_object(self, bucket: str, key: str) -> ObjectMetadata:
         """Get object metadata without downloading content.
 
@@ -287,8 +430,7 @@ class S3Client:
         Raises:
             ClientError: If object doesn't exist
         """
-        client = await self._get_client()
-        response = await self._retry_operation(client.head_object, Bucket=bucket, Key=key)
+        response = await self._head_object_raw(bucket, key)
 
         return ObjectMetadata(
             content_length=response["ContentLength"],

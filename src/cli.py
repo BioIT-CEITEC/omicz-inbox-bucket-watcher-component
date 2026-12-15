@@ -76,6 +76,12 @@ def main(config_path: Optional[str], log_level: str, once: bool) -> None:
             endpoint_url=config.s3.endpoint_url,
             use_ssl=config.s3.use_ssl,
             verify_ssl=config.s3.verify_ssl,
+            connect_timeout=config.s3.connect_timeout_seconds,
+            read_timeout=config.s3.read_timeout_seconds,
+            max_pool_connections=config.s3.max_pool_connections,
+            multipart_copy_threshold=config.s3.multipart_copy_threshold,
+            multipart_copy_part_size=config.s3.multipart_copy_part_size,
+            multipart_copy_concurrency=config.s3.multipart_copy_concurrency,
         )
 
         # Create components

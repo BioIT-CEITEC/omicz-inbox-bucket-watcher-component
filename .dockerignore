@@ -45,3 +45,4 @@ config.yaml
 
 # Test files
 tests/
+k8s/

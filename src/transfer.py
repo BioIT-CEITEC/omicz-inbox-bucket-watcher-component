@@ -7,7 +7,7 @@ import logging
 from typing import List
 
 from .models import Directory, S3Location, TransferResult
-from .s3_client import S3Client
+from .s3_client import S3Client, S3Object
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +75,10 @@ class TransferManager:
             )
 
         # List all objects under the directory prefix (excluding CHECKSUM file)
-        objects_to_copy: List[str] = []
+        objects_to_copy: List[S3Object] = []
         async for obj in self.s3_client.list_objects_v2(inbox_bucket, directory.prefix):
             if not obj.key.endswith(".CHECKSUM"):
-                objects_to_copy.append(obj.key)
+                objects_to_copy.append(obj)
 
         if not objects_to_copy:
             logger.warning(f"No objects to transfer in directory: {directory.prefix}")
@@ -93,16 +93,17 @@ class TransferManager:
         # Copy objects with concurrency limit
         semaphore = asyncio.Semaphore(self.max_concurrent_copies)
 
-        async def copy_with_semaphore(source_key: str):
+        async def copy_with_semaphore(obj: S3Object):
             async with semaphore:
-                return await self._copy_object(inbox_bucket, source_key, directory.prefix)
+                return await self._copy_object(inbox_bucket, obj.key, directory.prefix, obj.size)
 
         # Create tasks for all objects
-        tasks = [copy_with_semaphore(key) for key in objects_to_copy]
+        tasks = [copy_with_semaphore(obj) for obj in objects_to_copy]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # Process results
-        for source_key, result in zip(objects_to_copy, results):
+        for obj, result in zip(objects_to_copy, results):
+            source_key = obj.key
             dest_key = self._compute_dest_key(source_key, directory.prefix)
             if isinstance(result, Exception):
                 logger.error(f"Failed to copy {source_key}: {result}")
@@ -152,13 +153,16 @@ class TransferManager:
             return f"{self.storage_prefix}{relative_key}"
         return relative_key
 
-    async def _copy_object(self, source_bucket: str, source_key: str, directory_prefix: str) -> bool:
+    async def _copy_object(
+        self, source_bucket: str, source_key: str, directory_prefix: str, size: int
+    ) -> bool:
         """Copy a single object from source to storage bucket.
 
         Args:
             source_bucket: Source bucket name
             source_key: Source object key
             directory_prefix: The watched directory prefix for computing dest key
+            size: Source object size from the listing; selects single vs multipart copy
 
         Returns:
             True if copy succeeded and verified, False otherwise
@@ -166,12 +170,13 @@ class TransferManager:
         dest_key = self._compute_dest_key(source_key, directory_prefix)
 
         try:
-            # Server-side copy
+            # Server-side copy (multipart for large objects)
             await self.s3_client.copy_object(
                 source_bucket=source_bucket,
                 source_key=source_key,
                 dest_bucket=self.storage_bucket,
                 dest_key=dest_key,
+                size=size,
             )
 
             # Verify the copy if enabled
@@ -208,11 +213,24 @@ class TransferManager:
                 return False
 
             if source_meta.etag != dest_meta.etag:
-                logger.error(
-                    f"ETag mismatch for {source_key} -> {dest_key}: "
-                    f"source={source_meta.etag}, dest={dest_meta.etag}"
+                # A multipart-upload ETag ("<md5>-<parts>") is computed differently
+                # from a single-part ETag (plain MD5). A server-side CopyObject
+                # re-stores the object as a single part, so the ETags legitimately
+                # differ for identical bytes. Only treat an ETag difference as a real
+                # mismatch when neither side is multipart; otherwise rely on the size
+                # check above (and the separate CHECKSUM validation).
+                source_multipart = "-" in source_meta.etag
+                dest_multipart = "-" in dest_meta.etag
+                if not source_multipart and not dest_multipart:
+                    logger.error(
+                        f"ETag mismatch for {source_key} -> {dest_key}: "
+                        f"source={source_meta.etag}, dest={dest_meta.etag}"
+                    )
+                    return False
+                logger.debug(
+                    f"Skipping ETag comparison (multipart) for {source_key} -> {dest_key}; "
+                    f"verified by size ({source_meta.content_length} bytes)"
                 )
-                return False
 
             logger.debug(f"Verified copy of {source_key} -> {dest_key}")
             return True

@@ -15,6 +15,15 @@ s3:
   endpoint_url: "https://s3.cloud.e-infra.cz"
   use_ssl: true
   verify_ssl: true
+  # Socket timeouts; server-side copies hold the connection until S3 finishes
+  connect_timeout_seconds: 10
+  read_timeout_seconds: 300
+  max_pool_connections: 50
+  # Objects at/above the threshold are copied with multipart UploadPartCopy
+  # (a single CopyObject times out on large objects and fails above 5 GiB)
+  multipart_copy_threshold: 268435456   # 256 MiB
+  multipart_copy_part_size: 268435456   # 256 MiB (min 5 MiB)
+  multipart_copy_concurrency: 8
 
 # Watcher Configuration
 watcher:

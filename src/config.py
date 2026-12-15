@@ -29,6 +29,24 @@ class S3Config(BaseSettings):
     endpoint_url: Optional[str] = Field(default=None, description="S3 endpoint URL (for MinIO/localstack)")
     use_ssl: bool = Field(default=True, description="Use SSL for S3 connections")
     verify_ssl: bool = Field(default=True, description="Verify SSL certificates")
+    connect_timeout_seconds: int = Field(default=10, description="S3 socket connect timeout")
+    read_timeout_seconds: int = Field(
+        default=300,
+        description="S3 socket read timeout; server-side copies hold the connection open"
+    )
+    max_pool_connections: int = Field(default=50, description="S3 connection pool size")
+    multipart_copy_threshold: int = Field(
+        default=256 * 1024 * 1024,
+        description="Objects at or above this size are copied with multipart UploadPartCopy"
+    )
+    multipart_copy_part_size: int = Field(
+        default=256 * 1024 * 1024,
+        description="Target part size for multipart copies (min 5 MiB)"
+    )
+    multipart_copy_concurrency: int = Field(
+        default=8,
+        description="Max parts copied in parallel per object"
+    )
 
 
 class WatcherConfig(BaseSettings):
